@@ -1,0 +1,146 @@
+AWS DEPLOYMENT STEPS (AMPLIFY + API GATEWAY + LAMBDA + DYNAMODB)
+Project: FastAPI backend + React frontend
+
+Recommended AWS setup:
+1) Frontend: AWS Amplify Hosting (S3 + CloudFront)
+2) REST API: API Gateway (HTTP API) -> Lambda (FastAPI via Mangum)
+3) WebSocket: API Gateway (WebSocket API) -> Lambda (ws_lambda)
+4) Data: DynamoDB
+
+------------------------------------------------------------
+PART A: CREATE DYNAMODB TABLES
+------------------------------------------------------------
+1) AWS Console -> DynamoDB -> Create table:
+   - Table name: glchess-users
+   - Partition key: user_id (Number)
+   - Add GSI:
+     - username-index: partition key username (String)
+     - email-index: partition key email (String)
+     - Projection: All attributes
+
+2) Create table: glchess-matches
+   - Partition key: match_id (Number)
+   - Add GSI:
+     - status-index: partition key status (String)
+     - Projection: All attributes
+
+3) Create table: glchess-friend-rooms
+   - Partition key: room_id (String)
+
+4) Create table: glchess-ws-connections
+   - Partition key: connection_id (String)
+   - Add GSI:
+     - room-id-index: partition key room_id (String)
+     - Projection: All attributes
+
+Use On-Demand capacity for all tables (simpler for early stage).
+
+------------------------------------------------------------
+PART B: DEPLOY REST API (FASTAPI ON LAMBDA)
+------------------------------------------------------------
+1) Package backend for Lambda:
+   From your project root:
+   - cd backend
+   - python3 -m venv venv && source venv/bin/activate
+   - pip install -r requirements.txt -t dist
+   - cp -R app dist/
+   - cd dist
+   - zip -r ../glchess-rest.zip .
+
+2) AWS Console -> Lambda -> Create function:
+   - Name: glchess-rest
+   - Runtime: Python 3.11
+   - Upload glchess-rest.zip
+   - Handler: app.lambda_handler.handler
+   - Memory: 512 MB (or higher if using Stockfish)
+   - Timeout: 30s
+
+3) Lambda Environment variables:
+   - DATA_STORE = dynamodb
+   - JWT_SECRET_KEY = <long-random-secret>
+   - CORS_ORIGINS = https://<your-amplify-domain>
+   - DDB_USERS_TABLE = glchess-users
+   - DDB_MATCHES_TABLE = glchess-matches
+   - DDB_USERS_USERNAME_INDEX = username-index
+   - DDB_USERS_EMAIL_INDEX = email-index
+   - DDB_MATCHES_STATUS_INDEX = status-index
+   - DDB_FRIEND_ROOMS_TABLE = glchess-friend-rooms
+   - DDB_WS_CONNECTIONS_TABLE = glchess-ws-connections
+   - DDB_WS_CONNECTIONS_ROOM_INDEX = room-id-index
+
+4) Attach IAM policy to Lambda role:
+   - DynamoDB read/write for all tables above.
+
+5) AWS Console -> API Gateway -> Create API:
+   - HTTP API
+   - Integration: Lambda (glchess-rest)
+   - Enable CORS
+   - Routes: ANY /{proxy+}
+   - Deploy stage: prod
+
+6) Note the HTTP API URL, e.g.
+   https://abc123.execute-api.us-east-1.amazonaws.com
+
+------------------------------------------------------------
+PART C: DEPLOY WEBSOCKET API (FRIEND GAMES)
+------------------------------------------------------------
+1) Package websocket Lambda:
+   Use the same backend zip (contains app/ws_lambda.py).
+
+2) AWS Console -> Lambda -> Create function:
+   - Name: glchess-ws
+   - Runtime: Python 3.11
+   - Upload glchess-rest.zip
+   - Handler: app.ws_lambda.handler
+   - Memory: 256 MB
+   - Timeout: 15s
+
+3) Attach IAM policy to Lambda role:
+   - DynamoDB read/write to glchess-friend-rooms, glchess-ws-connections
+   - execute-api:ManageConnections on your WebSocket API
+
+4) AWS Console -> API Gateway -> Create API:
+   - WebSocket API
+   - Route selection expression: $request.body.type
+   - Routes:
+     - $connect -> glchess-ws
+     - $disconnect -> glchess-ws
+     - join -> glchess-ws
+     - move -> glchess-ws
+     - resign -> glchess-ws
+     - restart -> glchess-ws
+     - ping -> glchess-ws
+   - Deploy stage: Prod
+
+5) Note WebSocket API URL, e.g.
+   wss://xyz789.execute-api.us-east-1.amazonaws.com/Prod
+
+------------------------------------------------------------
+PART D: DEPLOY FRONTEND (AMPLIFY HOSTING)
+------------------------------------------------------------
+1) AWS Console -> Amplify -> Host web app.
+2) Connect your GitHub repository.
+3) Build settings:
+   - Amplify auto-detects amplify.yml in repo root.
+4) Add environment variables in Amplify:
+   - VITE_API_BASE_URL = https://abc123.execute-api.us-east-1.amazonaws.com
+   - VITE_WS_BASE_URL = wss://xyz789.execute-api.us-east-1.amazonaws.com/Prod
+   - VITE_WS_MODE = apigw
+5) Deploy app and wait for Amplify URL.
+
+------------------------------------------------------------
+PART E: FINAL WIRING + SMOKE TEST
+------------------------------------------------------------
+1) Update Lambda env CORS_ORIGINS to include Amplify URL.
+2) Smoke test:
+   - Open frontend URL.
+   - Play vs Computer (uses /bot/stockfish endpoints).
+   - Friend game: create invite link, both clients connect and exchange moves.
+
+------------------------------------------------------------
+NOTES
+------------------------------------------------------------
+- Stockfish on Lambda: the backend will fall back to legal random moves unless
+  a Stockfish binary is bundled in the zip or provided via Lambda layer.
+- For production, increase Lambda memory for faster Stockfish.
+- Rotate JWT secrets before public launch.
